@@ -21,16 +21,53 @@ LOG_MODULE_REGISTER(soc_power, CONFIG_SOC_LOG_LEVEL);
 
 static void ft_enter_sleep_prepare();
 
+/* Set when LP_LowpowerIn() was actually entered, so exit only undoes what was done */
+static bool ft_deep_sleep_entered;
+
+/*
+ * Deep sleep (SLEEPDEEP + LP_LowpowerIn) stops SysTick.
+ *
+ * With a low-power companion (system_timer_lpm.c), the TC wakes the CPU for
+ * the next kernel timeout and the elapsed time is compensated on exit, so
+ * deep sleep is always allowed.
+ *
+ * Without one, the SysTick driver keeps SysTick enabled whenever a finite
+ * kernel timeout is pending and only disables it for an idle-forever wait,
+ * so SysTick being enabled means deep sleep must be avoided.
+ */
+static bool ft_systick_timeout_pending(void)
+{
+#ifdef CONFIG_SYSTEM_TIMER_LPM_COMPANION_NONE
+    return (SysTick->CTRL & SysTick_CTRL_ENABLE_Msk) != 0;
+#else
+    return false;
+#endif
+}
+
 static void ft_pm_enter_deep_sleep_inner(bool enable)
 {
 
-#ifdef CONFIG_CROS_EC_RW   
+#ifdef CONFIG_CROS_EC_RW
     if(enable){
+        if (ft_systick_timeout_pending())
+        {
+            /* Plain WFI sleep: SysTick keeps running and wakes the CPU */
+            ft_deep_sleep_entered = false;
+            SCB->SCR &= ~(SCB_SCR_SLEEPDEEP_Msk);
+            k_cpu_idle();
+            return;
+        }
+
+        ft_deep_sleep_entered = true;
         SCB->SCR |= (SCB_SCR_SLEEPDEEP_Msk);
         ft_enter_sleep_prepare();
 
     }else{
-        LP_LowpowerOut();
+        if (ft_deep_sleep_entered)
+        {
+            ft_deep_sleep_entered = false;
+            LP_LowpowerOut();
+        }
     }
 #endif
 }
