@@ -65,8 +65,14 @@ static void ft_pm_enter_deep_sleep_inner(bool enable)
     }else{
         if (ft_deep_sleep_entered)
         {
+            /* Interrupts are still masked (PRIMASK): restore the clocks
+             * before any ISR or thread runs */
+            void ft_sys_wake_up(void);
+
             ft_deep_sleep_entered = false;
+            ft_sys_wake_up();
             LP_LowpowerOut();
+            random_init();
         }
     }
 #endif
@@ -100,16 +106,20 @@ static void ft_enter_sleep_prepare()
         
         HAL_Enable_Four_Line_Mode(1);
         LP_LowpowerIn();
-        __enable_irq();
-       
 
-        k_cpu_idle();
-
-        void ft_sys_wake_up(void);
-        ft_sys_wake_up();
-        //printk("exit low power\n");
-        LP_LowpowerOut();
-        random_init();
+        /*
+         * Any interrupt wakes the WFI, but PRIMASK keeps it pending until
+         * pm_state_exit_post_ops() restored the clocks. With k_cpu_idle()
+         * the ISRs ran first, on the unrestored clock source (the exit post
+         * ops ran from the ISR wrapper, LP_LowpowerOut() only), and kept
+         * interrupting ft_sys_wake_up() while it switched the oscillator and
+         * the XIP flash clock.
+         */
+        __disable_irq();
+        __set_BASEPRI(0);
+        __ISB();
+        __DSB();
+        __WFI();
 #endif
 }
 
@@ -152,5 +162,7 @@ void pm_state_exit_post_ops(enum pm_state state, uint8_t substate_id)
     default:
         break;
     }
+    /* irq_unlock() only clears BASEPRI, PRIMASK was set before the WFI */
+    __enable_irq();
     irq_unlock(0);
 }
