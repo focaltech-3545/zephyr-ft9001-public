@@ -1061,13 +1061,24 @@ static int ft_udc_msg_handle_ep0(const struct device *dev)
     }
 
     if (csr_l & DEV_CSR0_SETUPEND)
-    { // control transfer data process is done
+    { // the host aborted the control transfer
         USBx->E0CSR_L = DEV_CSR0_SERVICE_SETUPEND;
 
         LOG_ERR("EP0 SETUPEND :%x\n", csr_l);
-        USBx->EINDEX = saved_idx;
-        udc_ft_hal_unlock(dev);
-        return 0;
+
+        /*
+         * The SETUP of the next transfer is often already there
+         * (RxPktRdy): handle it now rather than waiting for another
+         * interrupt.
+         */
+        csr_l = USBx->E0CSR_L;
+        if (!(csr_l & DEV_CSR0_RXPKTRDY))
+        {
+            USBx->EINDEX = saved_idx;
+            udc_ft_hal_unlock(dev);
+            return 0;
+        }
+        csr_l_hex = csr_l;
     }
 
     if (csr_l & DEV_CSR0_RXPKTRDY)
