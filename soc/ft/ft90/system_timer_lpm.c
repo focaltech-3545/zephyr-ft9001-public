@@ -10,8 +10,9 @@
  * timeout and to measure the time spent asleep.
  *
  * TC is a 16-bit down counter: on underflow it raises IF and reloads TCMR, so
- * a reload period is TCMR + 1 ticks. The TCCNTR value read back does not move
- * on FT9001, so the TC is only ever timed through IF.
+ * a reload period is TCMR + 1 ticks. It only counts with IE = 1 (TCCNTR stays
+ * at its reload value otherwise), in run mode and in LOWPOWER, so the exact
+ * time asleep is read back from TCCNTR on any wake-up, TC or not.
  *
  * The 128 kHz PMU clock is an RC oscillator (measured 17% slow on FT9001), so
  * its real rate is calibrated at boot against the CPU cycle counter.
@@ -65,23 +66,32 @@ BUILD_ASSERT(!DT_NODE_HAS_STATUS_OKAY(FT_TC_NODE),
  */
 #define FT_TC_HALT_BITS (TC_WAIT | TC_DOZE | TC_STOP | TC_DBG | TC_RN)
 
-/* Bounded wait for IS to clear; a set IS would wake the CPU right away */
-#define FT_TC_IS_CLEAR_RETRIES 1000U
+/*
+ * Bound of the wait for IS/IF to clear in z_sys_clock_lpm_enter(): at least
+ * 500 us (several TC ticks), as each poll takes at least one CPU cycle.
+ */
+#define FT_TC_CLEAR_WAIT_POLLS (CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC / 2000U)
+
+/* Longer sleeps saturate the 16-bit reload at any accepted TC rate */
+#define FT_TC_MAX_SLEEP_US (((uint64_t)FT_TC_MAX_TICKS * USEC_PER_SEC) / FT_TC_CAL_MIN_HZ + 1U)
 
 /* TC tick rate, set by z_sys_clock_lpm_init() before any enter/exit */
 static uint16_t lpm_tc_freq_hz;
 
-/* Reload value programmed by the last z_sys_clock_lpm_enter() */
+/*
+ * TC period (ticks) programmed by the last z_sys_clock_lpm_enter(), as
+ * TCMR = lpm_load_ticks - 1. At least 2 so that TCMR = 0 is never used.
+ */
 static uint16_t lpm_load_ticks;
+
+/* The last z_sys_clock_lpm_enter() started the TC (TC_IE set) */
+static bool lpm_armed;
 
 /* Boot calibration outcome, reported once the console is up */
 static bool lpm_tc_cal_ok;
 
-/*
- * Set by the TC ISR on the wake-up underflow. IF is not relied on alone:
- * IF only gets set with IE = 1, so it is not assumed to survive IE = 0.
- */
-static volatile bool lpm_alarm_fired;
+/* Underflows handled by the TC ISR since the last z_sys_clock_lpm_enter() */
+static volatile uint32_t lpm_underflows;
 
 /*
  * TCCR read-modify-write helper. IF is write-1-to-clear and CU is
@@ -100,25 +110,59 @@ static void ft_tc_isr(const void *arg)
 {
     ARG_UNUSED(arg);
 
-    /* One-shot: disable the interrupt and clear the flag */
-    ft_tc_ctrl_update(TC_IE, TC_IF);
-    lpm_alarm_fired = true;
+    /*
+     * Keep IE: the counter stops with IE = 0, and z_sys_clock_lpm_exit()
+     * still has to read it if this runs first. Exit disables the TC.
+     */
+    ft_tc_ctrl_update(0U, TC_IF);
+    lpm_underflows++;
 }
 
-/* Wait until TCCR.IF reads @p set, bounded by @p limit_cyc CPU cycles */
+/*
+ * TCCNTR is in the 128 kHz clock domain: a read racing a counter update may
+ * return a transient value, so read until two reads agree. A tick lasts far
+ * longer than a few reads, so this ends within a couple of tries.
+ */
+static uint16_t ft_tc_read_cntr(void)
+{
+    uint16_t prev = FT_TC->TCCNTR;
+
+    for (int i = 0; i < 4; i++)
+    {
+        uint16_t cur = FT_TC->TCCNTR;
+
+        if (cur == prev)
+        {
+            break;
+        }
+        prev = cur;
+    }
+
+    return prev;
+}
+
+/*
+ * Wait until TCCR.IF reads @p set, bounded by @p limit_cyc CPU cycles. The
+ * iteration count (each at least one cycle) also ends the wait should CYCCNT
+ * not count.
+ */
 static bool ft_tc_wait_if(bool set, uint32_t limit_cyc)
 {
     uint32_t t0 = DWT->CYCCNT;
 
-    while (((FT_TC->TCCR & TC_IF) != 0U) != set)
+    for (uint32_t n = 0U; n < limit_cyc; n++)
     {
+        if (((FT_TC->TCCR & TC_IF) != 0U) == set)
+        {
+            return true;
+        }
         if ((DWT->CYCCNT - t0) >= limit_cyc)
         {
-            return false;
+            break;
         }
     }
 
-    return true;
+    return false;
 }
 
 /*
@@ -167,6 +211,8 @@ static void ft_tc_calibrate(void)
     uint32_t hz;
 
     CoreDebug->DEMCR = demcr | CoreDebug_DEMCR_TRCENA_Msk;
+    __DSB();
+    __ISB();
     dwt_ctrl = DWT->CTRL;
 
     if ((dwt_ctrl & DWT_CTRL_NOCYCCNT_Msk) != 0U)
@@ -182,6 +228,9 @@ static void ft_tc_calibrate(void)
     period_b = ft_tc_measure_period(FT_TC_CAL_TICKS_B, limit_cyc);
 
     ft_tc_ctrl_update(TC_IE, TC_IF);
+    /* Let the TCCR write land before clearing the IRQ it may have pended */
+    (void)FT_TC->TCCR;
+    __DSB();
     NVIC_ClearPendingIRQ(FT_TC_IRQ);
     DWT->CTRL = dwt_ctrl;
     CoreDebug->DEMCR = demcr;
@@ -233,35 +282,90 @@ void z_sys_clock_lpm_init(void)
 
 void z_sys_clock_lpm_enter(uint64_t max_lpm_time_us)
 {
-    /* Round down: waking up early is allowed, waking up late is not */
-    uint64_t ticks = (max_lpm_time_us * lpm_tc_freq_hz) / USEC_PER_SEC;
-    uint32_t retries = FT_TC_IS_CLEAR_RETRIES;
+    /*
+     * Bounded first so the product can not overflow (an idle-forever wait
+     * passes a huge value). Round down: waking up early is allowed, waking
+     * up late is not.
+     */
+    uint64_t us = MIN(max_lpm_time_us, FT_TC_MAX_SLEEP_US);
+    uint64_t ticks = (us * lpm_tc_freq_hz) / USEC_PER_SEC;
+    uint32_t polls = FT_TC_CLEAR_WAIT_POLLS;
 
-    lpm_load_ticks = (uint16_t)CLAMP(ticks, 1U, FT_TC_MAX_TICKS);
-    lpm_alarm_fired = false;
+    lpm_load_ticks = (uint16_t)CLAMP(ticks, 2U, FT_TC_MAX_TICKS);
+    lpm_underflows = 0U;
+    lpm_armed = false;
 
-    FT_TC->TCMR = lpm_load_ticks;
+    FT_TC->TCMR = lpm_load_ticks - 1U;
     ft_tc_ctrl_update(0U, TC_CU | TC_IF);
-    NVIC_ClearPendingIRQ(FT_TC_IRQ);
 
-    while (((FT_TC->TCCR & TC_IS) != 0U) && (retries-- > 0U))
+    /*
+     * IS/IF of the previous period can take a TC tick to clear. Setting IE
+     * before would pend the IRQ at once, end the sleep right away and count
+     * a full period. Lock-free bound: sys_clock_lock is held here, so no
+     * k_busy_wait(). Should it not clear, sleep without the TC (other wake
+     * sources only) and let z_sys_clock_lpm_exit() report no time.
+     */
+    while ((FT_TC->TCCR & (TC_IS | TC_IF)) != 0U)
     {
+        if (polls-- == 0U)
+        {
+            return;
+        }
     }
 
+    (void)FT_TC->TCCR;
+    __DSB();
+    NVIC_ClearPendingIRQ(FT_TC_IRQ);
     ft_tc_ctrl_update(0U, TC_IE);
+    lpm_armed = true;
 }
 
 uint64_t z_sys_clock_lpm_exit(void)
 {
     /*
-     * Only a TC wake-up is timed: one full period up to the underflow. The
-     * partial period of an earlier wake-up can not be read back (TCCNTR).
+     * Read TCCNTR before clearing IE, which stops the counter. The counter
+     * started at TCMR = lpm_load_ticks - 1 when IE was set in
+     * z_sys_clock_lpm_enter(), and each period is lpm_load_ticks ticks:
+     * elapsed = full periods (underflows, handled or pending IF) + the part
+     * of the current one. This covers early wake-ups and the wake-up latency
+     * after the TC expired. An underflow between the IF and TCCNTR reads is
+     * caught by re-reading TCCNTR after IF.
      */
-    bool expired = lpm_alarm_fired || ((FT_TC->TCCR & TC_IF) != 0U);
-    uint32_t ticks = expired ? ((uint32_t)lpm_load_ticks + 1U) : 0U;
+    uint32_t ticks = 0U;
+
+    if (lpm_armed)
+    {
+        const uint16_t tcmr = lpm_load_ticks - 1U;
+        bool pending = (FT_TC->TCCR & TC_IF) != 0U;
+        uint16_t cntr = ft_tc_read_cntr();
+        uint32_t periods;
+
+        if (!pending && ((FT_TC->TCCR & TC_IF) != 0U))
+        {
+            pending = true;
+            cntr = ft_tc_read_cntr();
+        }
+
+        periods = lpm_underflows + (pending ? 1U : 0U);
+        ticks = periods * (uint32_t)lpm_load_ticks;
+        if (cntr <= tcmr)
+        {
+            ticks += tcmr - cntr;
+        }
+        lpm_armed = false;
+    }
 
     ft_tc_ctrl_update(TC_IE, TC_IF);
-    NVIC_ClearPendingIRQ(FT_TC_IRQ);
+
+    /*
+     * Leave a pending TC IRQ alone: it is what woke the CPU, and its ISR,
+     * run once interrupts are unlocked, is the only interrupt exit after a
+     * TC wake-up. Timeouts that expired while asleep are announced from the
+     * idle thread, with interrupts and the scheduler locked, so the threads
+     * they ready are only switched to on an interrupt exit; without one the
+     * idle thread would go back to sleep with them ready. The late ISR is
+     * harmless: lpm_underflows is reset by the next z_sys_clock_lpm_enter().
+     */
 
     return ((uint64_t)ticks * USEC_PER_SEC) / lpm_tc_freq_hz;
 }
