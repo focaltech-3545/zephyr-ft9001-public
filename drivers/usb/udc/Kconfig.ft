@@ -16,9 +16,11 @@ if UDC_FOCALTECH
 config UDC_FT_STACK_SIZE
 	int "UDC controller driver internal thread stack size"
 	depends on UDC_FOCALTECH
-	default 4096
+	default 2048
 	help
-	  ccm device controller driver internal thread stack size.
+	  FocalTech device controller driver internal thread stack size.
+	  Measured peak on chudow is about 200 bytes; an error LOG_* call in
+	  immediate log mode adds about 500 to 700 bytes on top.
 
 config UDC_FT_THREAD_PRIORITY
 	int "FOCALTECH controller driver thread priority"

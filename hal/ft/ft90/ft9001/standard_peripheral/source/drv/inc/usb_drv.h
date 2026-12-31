@@ -23,6 +23,7 @@
 
 int USBC_EpxOpen(FT_USBD_Type* USBCx, uint8_t ep_addr, uint16_t ep_mps, uint8_t ep_type, int speed_idx);
 int USBC_EpxReset(FT_USBD_Type* USBCx, uint8_t ep_addr);
+void USBC_EpxFlush(FT_USBD_Type* USBCx, uint8_t ep_addr);
 int USBC_EpxClose(FT_USBD_Type* USBCx, uint8_t ep_addr);
 void CPM_UsbPhyInit(uint8_t src_type);
 void DRV_CPM_UsbPhyDeinit(void);

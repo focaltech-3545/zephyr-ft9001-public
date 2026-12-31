@@ -133,6 +133,7 @@ struct udc_ft_data
     uint8_t addr; /* Host assigned USB device address */
     uint8_t usb_enum_err;
     uint8_t setup_action;
+    uint16_t ep0_in_sent; /* Bytes of the current EP0 IN data stage sent */
     bool enum_done;
     bool disable_suspend_irq;
 #ifdef CONFIG_PM
@@ -162,7 +163,7 @@ static int udc_ft_clock_request(const struct device *dev, bool on)
     /* enable clock for subsystem */
     const struct device *clk = DEVICE_DT_GET(DT_NODELABEL(cpm));
     if (!device_is_ready(clk)) {
-        LOG_ERR("CPM device not ready!\n");
+        LOG_ERR("CPM device not ready!");
         return -ENODEV;
     }
 
@@ -453,7 +454,7 @@ static int ft_udc_xfer_out(const struct device *dev, uint8_t ep, bool strict)
     {
         if (strict)
         {
-            LOG_ERR("EP 0x%02x busy", ep);
+            LOG_DBG("EP 0x%02x busy", ep);
             return -EAGAIN;
         }
         return 0;
@@ -464,7 +465,7 @@ static int ft_udc_xfer_out(const struct device *dev, uint8_t ep, bool strict)
     {
         if (strict)
         {
-            LOG_ERR("No buffer queued for EP 0x%02x", ep);
+            LOG_DBG("No buffer queued for EP 0x%02x", ep);
             return -ENODATA;
         }
         return 0;
@@ -498,8 +499,8 @@ static int ft_udc_xfer_out(const struct device *dev, uint8_t ep, bool strict)
         // Clear sentstall and restart data toggle.
         if (csr_l & DEV_RXCSR_SENT_STALL)
         {
-            // clear SendStall bit
-            csr_l &= ~DEV_RXCSR_SEND_STALL;
+            // clear SendStall and SentStall (cleared by writing 0)
+            csr_l &= ~(DEV_RXCSR_SEND_STALL | DEV_RXCSR_SENT_STALL);
 
             csr_l |= DEV_RXCSR_CLR_DATA_TOG;
             // set ClrDataTog
@@ -510,8 +511,6 @@ static int ft_udc_xfer_out(const struct device *dev, uint8_t ep, bool strict)
             ft_ep_out_data_recived=0;
         }
         USBx->RXCSR_L = csr_l;
-
- 
     }
     USBx->EINDEX = saved_idx;
     udc_ft_hal_unlock(dev);
@@ -547,8 +546,9 @@ static inline int ft_udc_reset_interrupt_ep_netbuf(const struct device *dev, str
 }*/
 static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // ready to send data from Host
 {
-    
+
     const struct udc_ft_config *config = dev->config;
+    struct udc_ft_data *priv = udc_get_private(dev);
     struct udc_ep_config *ep_cfg = udc_get_ep_cfg(dev, ep);
     struct net_buf *buf;
     uint8_t *data_ptr;
@@ -576,17 +576,17 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
     if (buf == NULL || buf->data == NULL)
     {
         /* No DATA IN request */
-        LOG_ERR("No DATA IN request,ep=%x", ep);
+        LOG_DBG("No DATA IN request,ep=%x", ep);
         return 0;
     }
 
     data_ptr = buf->data;
     data_len = buf->len;
-    data_len = MIN(config->ep_cfg_in[ep_idx].caps.mps, buf->len);
+    data_len = MIN(udc_mps_ep_size(ep_cfg), buf->len);
 
     if (udc_ep_is_busy(ep_cfg))
     {
-        LOG_ERR("EPI 0x%02x busy", ep);
+        LOG_DBG("EPI 0x%02x busy", ep);
         //ft_udc_reset_interrupt_ep_netbuf(dev, ep_cfg, 0);
         // udc_ep_set_busy(ep_cfg, false);
         return 0;
@@ -602,7 +602,7 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
         csr_l = USBx->E0CSR_L;
         if (csr_l & DEV_CSR0_TXPKTRDY)
         {
-            LOG_ERR("DATA is not sent out1\n");
+            LOG_DBG("DATA is not sent out1");
             USBx->EINDEX = saved_idx;
             udc_ft_hal_unlock(dev);
             return 0;
@@ -613,7 +613,7 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
         csr_l = USBx->TXCSR_L;
         if (csr_l & DEV_TXCSR_TXPKTRDY)
         {
-            LOG_ERR("DATA is not sent out2\n");
+            LOG_DBG("DATA is not sent out2");
             USBx->EINDEX = saved_idx;
 
             //ft_udc_reset_interrupt_ep_netbuf(dev, ep_cfg, 0);
@@ -629,7 +629,7 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
     {
         if (csr_l & DEV_TXCSR_FIFO_NOT_EMPTY)
         {
-            LOG_ERR("DATA is not sent out");
+            LOG_DBG("DATA is not sent out");
         }
         fifo_ptr = udc_ft_get_fifo_ptr(USBx, ep_idx);
 #ifdef CONFIG_UDC_FT_DMA
@@ -649,19 +649,34 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
 
         if (ep == USB_CONTROL_EP_IN)
         {
-           
-            if (data_len < config->ep_cfg_in[ep_idx].caps.mps)
+            const struct usb_setup_packet *setup = (const void *)priv->setup;
+            bool last = (data_len == buf->len);
+
+            /*
+             * A data stage shorter than wLength that ends on a full packet
+             * needs a ZLP. The stack normally flags it; derive it from
+             * wLength too, so that DataEnd is never set early.
+             */
+            if (last && (data_len == udc_mps_ep_size(ep_cfg)) &&
+                ((priv->ep0_in_sent + data_len) < setup->wLength))
+            {
+                udc_ep_buf_set_zlp(buf);
+            }
+            priv->ep0_in_sent += data_len;
+
+            /*
+             * DataEnd only with the last packet of the data stage: more
+             * data, or the ZLP, follows on the TX completion
+             * (ft_udc_ep0_in_continue()).
+             */
+            if (last && !udc_ep_buf_has_zlp(buf))
             {
                 USBx->E0CSR_L = DEV_CSR0_TXPKTRDY | DEV_CSR0_DATAEND;
-              
             }
             else
             {
                 USBx->E0CSR_L = DEV_CSR0_TXPKTRDY;
             }
-
-           
-
         }
         else
         {
@@ -692,7 +707,7 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
         udc_ep_buf_clear_zlp(buf);
         if (ep == USB_CONTROL_EP_IN)
         {
-            LOG_ERR("Wrong ZLP %x", ep);
+            /* Data stage ended on a full packet: ZLP ends it */
             USBx->E0CSR_L = DEV_CSR0_TXPKTRDY | DEV_CSR0_DATAEND;
         }
         else
@@ -710,7 +725,7 @@ static int ft_udc_xfer_in(const struct device *dev, uint8_t ep, bool strict) // 
     }
     else
     {
-        LOG_ERR("Len 0 pkt :%x", ep);
+        LOG_DBG("Len 0 pkt :%x", ep);
         if (ep == USB_CONTROL_EP_IN)
         {
             // Nothing is done
@@ -782,7 +797,7 @@ static inline int ft_udc_msg_handle_out(const struct device *dev, struct udc_ft_
 
 
     if(read_count==0){
-        printk("wrn len0\n");
+        LOG_DBG("wrn len0");
     }
 
     data_len = net_buf_tailroom(buf); // ready to receive data_len data
@@ -881,15 +896,17 @@ static int ft_udc_msg_handle_in(const struct device *dev, struct udc_ft_msg *msg
    
     buf = udc_buf_get(ep_cfg);
 
-    if(is_interrupt_ep){
+    /*
+     * Bulk IN follows the strict OUT/IN host command sequence (one response
+     * at a time); only the interrupt EP can have the next transfer queued.
+     */
+    if (is_interrupt_ep)
+    {
         buf_pre = udc_buf_peek(ep_cfg);
-        if(buf_pre!=NULL&&buf_pre!=buf){
-            
-            if(buf_pre->len){// need send next interrupt data
-                LOG_INF("note!has interrupt data,%p,%p,%d\n",buf_pre,buf,buf_pre->len);
-                udc_ep_set_busy(ep_cfg, false);
-                ft_udc_xfer_in(dev, ep, false);
-            }
+        if ((buf_pre != NULL) && (buf_pre != buf) && buf_pre->len)
+        {
+            udc_ep_set_busy(ep_cfg, false);
+            ft_udc_xfer_in(dev, ep, false);
         }
     }
     
@@ -940,8 +957,9 @@ static int ft_udc_handle_ep0_setup(const struct device *dev,FT_USBD_Type *const 
     uint8_t csr_l=DEV_CSR0_SERVICE_RXPKTRDY;
 
 
-    /* Make sure there isn't any obsolete data stage buffer queued */
-    udc_purge_queues(dev);
+    /* Obsolete data/status stage buffers are cancelled by udc_setup_received() */
+
+    priv->ep0_in_sent = 0;
 
     udc_ep_set_busy(cfg_out, false);
     udc_ep_set_busy(cfg_in, false);
@@ -952,8 +970,8 @@ static int ft_udc_handle_ep0_setup(const struct device *dev,FT_USBD_Type *const 
 
     /* Update to next stage of CTRL transfer */
     
-    if((setup->bmRequestType&0x60)==0x20){
-        //printk("USB_REQUEST_CLASS\n");
+    if (USB_REQTYPE_GET_TYPE(setup->bmRequestType) != USB_REQTYPE_TYPE_STANDARD) {
+        /* class and vendor requests: left to the stack */
         USBx->E0CSR_L = csr_l;
 
     }else{
@@ -962,20 +980,20 @@ static int ft_udc_handle_ep0_setup(const struct device *dev,FT_USBD_Type *const 
 
                 case USB_SREQ_SET_ADDRESS:
                     priv->addr = setup->wValue;
-                    LOG_DBG("SET_ADDRESS %x\n", setup->wValue);
+                    LOG_DBG("SET_ADDRESS %x", setup->wValue);
                     USBx->E0CSR_L=DEV_CSR0_SERVICE_RXPKTRDY|DEV_CSR0_DATAEND;
                     priv->setup_action=USB_SREQ_SET_ADDRESS;
                     break;
 
 
                 case USB_SREQ_SET_CONFIGURATION:
-                    LOG_DBG("set config\n");
+                    LOG_DBG("set config");
                     USBx->E0CSR_L=DEV_CSR0_SERVICE_RXPKTRDY|DEV_CSR0_DATAEND;
                     priv->setup_action=USB_SREQ_SET_CONFIGURATION;
                     break;
                 case USB_SREQ_GET_CONFIGURATION:
                      USBx->E0CSR_L=DEV_CSR0_SERVICE_RXPKTRDY|DEV_CSR0_DATAEND; 
-                     LOG_DBG("USB_GET_CONFIGURATION\n"); 
+                     LOG_DBG("USB_GET_CONFIGURATION"); 
                      break; 
                 case USB_SREQ_SET_INTERFACE:
                     //printk("set interface\n");
@@ -997,12 +1015,12 @@ static int ft_udc_handle_ep0_setup(const struct device *dev,FT_USBD_Type *const 
                     USBx->E0CSR_L=DEV_CSR0_SERVICE_RXPKTRDY|DEV_CSR0_DATAEND;
                     break;
                 case USB_SREQ_GET_DESCRIPTOR:
-                    LOG_DBG("USB_SREQ_GET_DESCRIPTOR\n");
+                    LOG_DBG("USB_SREQ_GET_DESCRIPTOR");
                     USBx->E0CSR_L=DEV_CSR0_SERVICE_RXPKTRDY;
                     break;
           
                 default:
-                    LOG_ERR("unsport bRequest=%x\n",setup->bRequest);
+                    LOG_ERR("unsport bRequest=%x",setup->bRequest);
                    // USBC_EP0ClearSendStall(config->base);
                     break;
         }
@@ -1029,6 +1047,31 @@ static int ft_udc_handle_ep0_setup(const struct device *dev,FT_USBD_Type *const 
 }
 
 // ep0
+/*
+ * An EP0 IN packet went out (TxPktRdy cleared, no new SETUP): send the next
+ * packet of the data stage, or its ZLP. ft_udc_xfer_in() only sends one
+ * packet per call, so data stages of 64 bytes or more need this.
+ */
+static void ft_udc_ep0_in_continue(const struct device *dev)
+{
+    struct udc_ep_config *cfg_in = udc_get_ep_cfg(dev, USB_CONTROL_EP_IN);
+    struct net_buf *buf = udc_buf_peek(cfg_in);
+
+    /* Only while a data stage sent by ft_udc_xfer_in() is in progress */
+    if ((buf == NULL) || (buf->data == NULL) || !udc_ep_is_busy(cfg_in))
+    {
+        return;
+    }
+
+    if ((buf->len == 0U) && !udc_ep_buf_has_zlp(buf))
+    {
+        return; /* data stage complete, DataEnd already set */
+    }
+
+    udc_ep_set_busy(cfg_in, false);
+    ft_udc_xfer_in(dev, USB_CONTROL_EP_IN, false);
+}
+
 static int ft_udc_msg_handle_ep0(const struct device *dev)
 {
     const struct udc_ft_config *config = dev->config;
@@ -1043,6 +1086,7 @@ static int ft_udc_msg_handle_ep0(const struct device *dev)
     uint8_t ep = USB_CONTROL_EP_IN;
     uint8_t csr_l;
     uint8_t csr_l_hex;
+    bool ep0_in_done = false;
     struct usb_setup_packet *setup = (void *)priv->setup;
  
     FT_USBD_Type *const USBx = config->base;
@@ -1064,7 +1108,7 @@ static int ft_udc_msg_handle_ep0(const struct device *dev)
     { // the host aborted the control transfer
         USBx->E0CSR_L = DEV_CSR0_SERVICE_SETUPEND;
 
-        LOG_ERR("EP0 SETUPEND :%x\n", csr_l);
+        LOG_ERR("EP0 SETUPEND :%x", csr_l);
 
         /*
          * The SETUP of the next transfer is often already there
@@ -1098,9 +1142,19 @@ static int ft_udc_msg_handle_ep0(const struct device *dev)
         udc_ft_read_packet(fifo_ptr, (uint8_t *)setup, EP_DEDAULT_PACK_LEN);
         ft_udc_handle_ep0_setup(dev,USBx);
     }
+    else if (!(csr_l & DEV_CSR0_TXPKTRDY))
+    {
+        /* The last EP0 IN packet was sent */
+        ep0_in_done = true;
+    }
 
     USBx->EINDEX = saved_idx;
     udc_ft_hal_unlock(dev);
+
+    if (ep0_in_done)
+    {
+        ft_udc_ep0_in_continue(dev);
+    }
     return 0;
 }
 
@@ -1263,7 +1317,7 @@ static ALWAYS_INLINE void ft_thread_handler(void *const arg)
             continue;
 
         err = 0;
-        // LOG_INF("--handle message enter, type:%x\n", msg.type);
+        // LOG_INF("--handle message enter, type:%x", msg.type);
 
         udc_lock_internal(dev, K_FOREVER);
 
@@ -1279,16 +1333,16 @@ static ALWAYS_INLINE void ft_thread_handler(void *const arg)
 
         case FT_UDC_MSG_TYPE_RESET:
             err = ft_udc_msg_handle_reset(dev, &msg);
-            LOG_INF("ft_udc_msg_handle_reset \n");
+            LOG_INF("ft_udc_msg_handle_reset");
             break;
 
         case FT_UDC_MSG_TYPE_SUSUPEND:
-            LOG_INF("ft_udc_msg_handle_suspend\n");
+            LOG_INF("ft_udc_msg_handle_suspend");
             err = ft_udc_msg_handle_suspend(dev, &msg);
             break;
 
         case FT_UDC_MSG_TYPE_RESUME:
-            LOG_INF("ft_udc_msg_handle_resume\n");
+            LOG_INF("ft_udc_msg_handle_resume");
             err = ft_udc_msg_handle_resume(dev, &msg);
             break;
 
@@ -1311,7 +1365,7 @@ static ALWAYS_INLINE void ft_thread_handler(void *const arg)
    
 
         case FT_UDC_MSG_TYPE_SW_RECONN:
-            LOG_INF("wrong message ft_thread_handler\n");
+            LOG_INF("wrong message ft_thread_handler");
             // err = ft_udc_msg_handle_sw_reconn(dev, &msg);
             break;
 
@@ -1323,10 +1377,10 @@ static ALWAYS_INLINE void ft_thread_handler(void *const arg)
 
         if (err)
         {
-            LOG_ERR("------ft_thread_handler get a message type :%x, err :%x\n", msg.type, err);
+            LOG_ERR("ft_thread_handler msg type:%x, err:%x", msg.type, err);
             udc_submit_event(dev, UDC_EVT_ERROR, err);
         }
-        // LOG_INF("--handle message exit, type:%x\n", msg.type);
+        // LOG_INF("--handle message exit, type:%x", msg.type);
         // k_msleep(1000);
     }
 }
@@ -1343,6 +1397,20 @@ static inline void ft_usb_resume_event(const struct device *dev)
 }
 
 // * @fn static inline uint8_t sys_read8(mm_reg_t addr);
+
+/*
+ * The SOF interrupt is only needed to report the first SOF after a bus
+ * reset or suspend (resume detection). Left enabled, it fires every 1 ms
+ * while the bus is active and takes CPU and XIP cache from long host
+ * commands (EC_CMD_FP_ASCP_ESTABLISH crypto runs about 190 ms).
+ */
+static inline void ft_udc_sof_irq(FT_USBD_Type *const USBx, bool enable)
+{
+    if (enable)
+        USBx->INTRUSBE |= USB_INTERRUPT_SOF;
+    else
+        USBx->INTRUSBE &= ~USB_INTERRUPT_SOF;
+}
 
 static void ft_udbd_isr(const struct device *dev)
 {
@@ -1366,6 +1434,13 @@ static void ft_udbd_isr(const struct device *dev)
     usbd_inttx = USBx->INTRTX;
     usbd_intrx = USBx->INTRRX;
 
+    /*
+     * Only enabled endpoints: a stray status bit must not reach
+     * udc_get_ep_cfg() for an endpoint that is not registered (NULL).
+     */
+    usbd_inttx &= USBx->INTRTXE;
+    usbd_intrx &= USBx->INTRRXE;
+
     // LOG_DBG("isr:%x tx:%x rx:%x, rxe:%x, txe:%x", usbd_intrusb,usbd_inttx,usbd_intrx, USBx->INTRRXE, USBx->INTRTXE);
 
     /*
@@ -1377,6 +1452,8 @@ static void ft_udbd_isr(const struct device *dev)
     if (usbd_intrusb & USB_INTERRUPT_RESET)
     {
         k_msgq_purge(priv->msgq);
+        /* The controller is back at address 0: drop a pending SET_ADDRESS */
+        priv->addr = 0;
     }
 
     if (usbd_intrusb & USB_INTERRUPT_CONNECT)
@@ -1397,6 +1474,7 @@ static void ft_udbd_isr(const struct device *dev)
     {
         msg.type = FT_UDC_MSG_TYPE_RESET;
         send_sof_once=0;
+        ft_udc_sof_irq(USBx, true);
         ft_udc_send_msg(dev, &msg);
     }
     
@@ -1405,6 +1483,7 @@ static void ft_udbd_isr(const struct device *dev)
     {
         priv->disable_suspend_irq=false;
         send_sof_once=1;
+        ft_udc_sof_irq(USBx, false);
         ft_usb_resume_event(dev);
     }
     /* USB SOF */
@@ -1417,6 +1496,9 @@ static void ft_udbd_isr(const struct device *dev)
             send_sof_once=1;
             //udc_submit_event(dev, UDC_EVT_SOF, 0);
         }
+
+        if (send_sof_once)
+            ft_udc_sof_irq(USBx, false);
 
 
 
@@ -1439,36 +1521,27 @@ static void ft_udbd_isr(const struct device *dev)
         ft_udc_send_msg(dev, &msg);
     }
     // IN_EP
-    ep_idx = 1;
-    while (usbd_inttx)
+    for (ep_idx = 1; ep_idx < config->num_of_eps; ep_idx++)
     {
-        if (usbd_inttx & (1 << ep_idx))
+        if (usbd_inttx & BIT(ep_idx))
         {
             ep = ep_idx | USB_EP_DIR_IN;
             msg.type = FT_UDC_MSG_TYPE_IN;
             msg.in.ep = ep;
             ft_udc_send_msg(dev, &msg);
-            usbd_inttx &= ~(1 << ep_idx);
         }
-        ep_idx++;
     }
 
     /*OUT_EP*/
-    ep_idx = 1;
-    while (usbd_intrx)
+    for (ep_idx = 1; ep_idx < config->num_of_eps; ep_idx++)
     {
-        if (usbd_intrx & (1 << ep_idx))
+        if (usbd_intrx & BIT(ep_idx))
         {
-            
-         
             ep = ep_idx | USB_EP_DIR_OUT;
             msg.type = FT_UDC_MSG_TYPE_OUT;
             msg.out.ep = ep;
-
             ft_udc_send_msg(dev, &msg);
-            usbd_intrx &= ~(1 << ep_idx);
         }
-        ep_idx++;
     }
 
     /*DMA*/
@@ -1489,6 +1562,7 @@ static void ft_udbd_isr(const struct device *dev)
     if (usbd_intrusb & USB_INTERRUPT_SUSPEND)
     {
         send_sof_once=0;
+        ft_udc_sof_irq(USBx, true);
         if(priv->usb_enum_err>=3){
             priv->usb_enum_err=0;
         }
@@ -1519,7 +1593,7 @@ static int udc_ft_ep_enqueue(const struct device *dev, struct udc_ep_config *con
 
     udc_buf_put(ep_cfg, buf);
 
-    LOG_DBG("%p enqueue [%p:%p] halted:%u, ep:%x, len:%x\n", dev, buf, ep_cfg, ep_cfg->stat.halted, ep_cfg->addr,
+    LOG_DBG("%p enqueue [%p:%p] halted:%u, ep:%x, len:%x", dev, buf, ep_cfg, ep_cfg->stat.halted, ep_cfg->addr,
             buf->len);
 
     /*If the net_buf addresses do not match, it indicates that the previous interrupt transfer data failed to be
@@ -1534,7 +1608,7 @@ static int udc_ft_ep_enqueue(const struct device *dev, struct udc_ep_config *con
             //msg.type = FT_UDC_MSG_TYPE_STATUS_IN;
             //msg.xfer.ep = USB_CONTROL_EP_IN;
             //ft_udc_send_msg(dev, &msg);
-            LOG_DBG("CONTROL_EP0\n");
+            LOG_DBG("CONTROL_EP0");
             if(priv->setup_action==USB_SREQ_SET_ADDRESS){
                 priv->setup_action=0;
                 buf = udc_buf_get(ep_cfg);
@@ -1574,9 +1648,27 @@ static int udc_ft_ep_enqueue(const struct device *dev, struct udc_ep_config *con
 static int udc_ft_ep_dequeue(const struct device *dev, struct udc_ep_config *const ep_cfg)
 {
     const struct udc_ft_config *config = dev->config;
-    LOG_DBG("Deque:%x\n", ep_cfg->addr);
+    uint8_t ep_idx = USB_EP_GET_IDX(ep_cfg->addr);
+
+    LOG_DBG("Deque:%x", ep_cfg->addr);
     udc_ft_hal_lock(dev);
-    USBC_EpxReset(config->base, ep_cfg->addr);
+    if (ep_idx == 0)
+    {
+        USBC_EpxReset(config->base, ep_cfg->addr);
+    }
+    else
+    {
+        /*
+         * The endpoint stays enabled: flush its FIFO but keep MaxP and the
+         * data toggle (USBC_EpxReset() zeroed MaxP, breaking later OUT
+         * transfers until the endpoint was enabled again).
+         */
+        USBC_EpxFlush(config->base, ep_cfg->addr);
+        if (USB_EP_DIR_IS_OUT(ep_cfg->addr))
+        {
+            ft_ep_out_data_recived = 0;
+        }
+    }
     udc_ft_hal_unlock(dev);
 
     ep_cfg->stat.halted = false;
@@ -1620,7 +1712,7 @@ static int udc_ft_ep_disable(const struct device *dev, struct udc_ep_config *con
     const struct udc_ft_config *config = dev->config;
     int status = 0;
 
-    LOG_DBG("Disalbe ep 0x%02x\n", ep_cfg->addr);
+    LOG_DBG("Disalbe ep 0x%02x", ep_cfg->addr);
     udc_ft_hal_lock(dev);
     ep_cfg->stat.enabled = false;
     status = USBC_EpxClose(config->base, ep_cfg->addr);
@@ -1642,7 +1734,7 @@ static int udc_ft_ep_set_halt(const struct device *dev, struct udc_ep_config *co
         LOG_INF("ep 0x%02x is already as halt", ep_cfg->addr);
         return 0;
     }
-    LOG_DBG("Set halt ep 0x%02x\n", ep_cfg->addr);
+    LOG_DBG("Set halt ep 0x%02x", ep_cfg->addr);
     udc_ft_hal_lock(dev);
     // HW set ep stall
     if (ep_cfg->addr == USB_CONTROL_EP_OUT || ep_cfg->addr == USB_CONTROL_EP_IN)
@@ -1865,7 +1957,7 @@ static int udc_ft_shutdown(const struct device *dev)
 {
     const struct udc_ft_config *config = dev->config;
     struct udc_ft_data *priv = udc_get_private(dev);
-    LOG_DBG("udc_ft_shutdown device %p\n", dev);
+    LOG_DBG("udc_ft_shutdown device %p", dev);
 
     /*close interrupt*/
     irq_disable(config->irq_num);
@@ -1991,7 +2083,7 @@ static int udc_ft_driver_preinit(const struct device *dev)
     config->irq_config_func(dev);
 
     // LOG_INF("Device %p (max. speed %d)", dev, config->speed_idx);
-    LOG_DBG("Device %p , base :%p, (max. speed %d)\n", dev, config->base, config->speed_idx);
+    LOG_DBG("Device %p , base :%p, (max. speed %d)", dev, config->base, config->speed_idx);
 
     return pm_device_driver_init(dev, udc_ft_pm_action);
 

@@ -42,11 +42,11 @@ int USBC_EpxOpen(FT_USBD_Type *USBCx, uint8_t ep_addr, uint16_t ep_mps, uint8_t 
         // usb2.0
         if (ep_dir_in)
         {
-            USBCx->RXFIFOSZ = 0x06;
+            USBCx->TXFIFOSZ = 0x06;
         }
         else
         {
-            USBCx->TXFIFOSZ = 0x06;
+            USBCx->RXFIFOSZ = 0x06;
         }
     }
     else
@@ -54,11 +54,11 @@ int USBC_EpxOpen(FT_USBD_Type *USBCx, uint8_t ep_addr, uint16_t ep_mps, uint8_t 
         // usb1.1
         if (ep_dir_in)
         {
-            USBCx->RXFIFOSZ = 0x03;
+            USBCx->TXFIFOSZ = 0x03;
         }
         else
         {
-            USBCx->TXFIFOSZ = 0x03;
+            USBCx->RXFIFOSZ = 0x03;
         }
     }
 
@@ -391,16 +391,45 @@ void USBC_BusReset(FT_USBD_Type *USBCx, uint8_t speed_idx)
     USBCx->EINDEX = 0;
 }
 
+/*
+ * INTRUSB is read-to-clear and consumed by the ISR: do not read-modify-write
+ * it here, that would drop pending RESET/SUSPEND/RESUME events.
+ */
 void USBC_Connect(FT_USBD_Type *USBCx)
 {
     USBCx->UCSR |= USB_POWER_SOFT_CONN;
-    USBCx->INTRUSB &= ~(USB_INTERRUPT_CONNECT);
 }
 
 void USBC_Disconnect(FT_USBD_Type *USBCx)
 {
     USBCx->UCSR &= ~USB_POWER_SOFT_CONN;
-    USBCx->INTRUSB &= ~(USB_INTERRUPT_DISCON);
+}
+
+/*
+ * Drop what is in an endpoint FIFO (dequeue). Unlike USBC_EpxReset(), keep
+ * MaxP and the data toggle: the endpoint stays enabled and the host keeps
+ * its toggle.
+ */
+void USBC_EpxFlush(FT_USBD_Type *USBCx, uint8_t ep_addr)
+{
+    uint8_t ep_idx = ep_addr & 0x7F;
+    uint8_t saved_idx = USBCx->EINDEX;
+
+    if (!ep_idx)
+    {
+        return;
+    }
+
+    USBCx->EINDEX = ep_idx;
+    if (ep_addr & 0x80)
+    {
+        USBCx->TXCSR_L = DEV_TXCSR_FLUSH_FIFO;
+    }
+    else
+    {
+        USBCx->RXCSR_L = DEV_RXCSR_FLUSH_FIFO;
+    }
+    USBCx->EINDEX = saved_idx;
 }
 
 void USBC_Enbale_Irq_Ep0(FT_USBD_Type *USBCx)
@@ -553,14 +582,11 @@ void USBC_EPxClearSendStall(FT_USBD_Type *USBCx, uint8_t ep_addr)
     {
         csr_l = USBCx->TXCSR_L;
         csr_h = USBCx->TXCSR_H;
-        if (csr_l & DEV_TXCSR_SENT_SATLL)
+        /* SentStall is cleared by writing 0; TxPktRdy is written back as read */
+        csr_l &= ~(DEV_TXCSR_SEND_STALL | DEV_TXCSR_SENT_SATLL | DEV_TXCSR_FLUSH_FIFO);
+        if (!(csr_h & DEV_TXCSR_ISO))
         {
-            csr_l &= ~(DEV_TXCSR_SEND_STALL);
-
-            if (!(csr_h & DEV_TXCSR_ISO))
-            {
-                csr_l |= DEV_TXCSR_CLR_DATA_TOG;
-            }
+            csr_l |= DEV_TXCSR_CLR_DATA_TOG;
         }
         USBCx->TXCSR_L = csr_l;
     }
@@ -568,14 +594,11 @@ void USBC_EPxClearSendStall(FT_USBD_Type *USBCx, uint8_t ep_addr)
     {
         csr_l = USBCx->RXCSR_L;
         csr_h = USBCx->RXCSR_H;
-        // printf("USBC_EPxClearSendStall Rxcsr %x\n",csr_l);
-        if (csr_l & DEV_RXCSR_SENT_STALL)
+        /* SentStall is cleared by writing 0; RxPktRdy is written back as read */
+        csr_l &= ~(DEV_RXCSR_SEND_STALL | DEV_RXCSR_SENT_STALL | DEV_RXCSR_FLUSH_FIFO);
+        if (!(csr_h & DEV_RXCSR_ISO))
         {
-            csr_l &= ~(DEV_RXCSR_SEND_STALL);
-            if (!(csr_h & DEV_RXCSR_ISO))
-            {
-                csr_l |= DEV_RXCSR_CLR_DATA_TOG;
-            }
+            csr_l |= DEV_RXCSR_CLR_DATA_TOG;
         }
         USBCx->RXCSR_L = csr_l;
     }
